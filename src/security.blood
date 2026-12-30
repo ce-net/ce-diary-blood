@@ -1,0 +1,298 @@
+namespace ce_diary
+
+pub const ENGINE_TAG: str = "pure-blood-0.0.26"
+pub const SERVER_VERSION: str = "1.0.0"
+pub const WORKER_COUNT: u64 = 16
+pub const MAX_BODY_BYTES: u64 = 65536
+pub const MAX_NOTE_BYTES: u64 = 16384
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn is_loopback_router_leak(raw: str) -> bool {
+    let low = ascii_lower(raw.trim())
+    low.contains("127.0.0.1:7780")
+        || low.contains("localhost:7780")
+        || low.contains("[::1]:7780")
+        || low.starts_with("ce://web/127.0.0.1")
+        || low.starts_with("ce://web/localhost")
+}
+
+/// Strict ISO date validator (YYYY-MM-DD, month 01..12, day 01..31).
+pub fn is_valid_iso_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    if s.byte(4) != 45 || s.byte(7) != 45 { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        if !is_digit_byte(s.byte(i)) { return false }
+    }
+    let m = ((s.byte(5) - 48) * 10) + (s.byte(6) - 48)
+    let d = ((s.byte(8) - 48) * 10) + (s.byte(9) - 48)
+    if m < 1 || m > 12 { return false }
+    if d < 1 || d > 31 { return false }
+    true
+}
+
+/// Strict diary project slug validator matching diary CLI conventions.
+pub fn is_valid_project_slug(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 60 { return false }
+    let first = s.byte(0)
+    let ok_first = (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
+    if !ok_first { return false }
+    if s.contains("..") { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 46
+            || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+/// Fail-closed secret path detector (CE-SCOPE-20).
+pub fn is_secret_path(path: str) -> bool {
+    let low = ascii_lower(path)
+    low.contains(".env")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+        || low.contains("id_rsa")
+        || low.contains("id_ed25519")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("credential")
+        || low.contains("passwd")
+        || low.contains("shadow")
+        || low.contains(".ssh/")
+        || low.contains(".gnupg/")
+        || low.contains("oauth")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("cloudflare.json")
+        || low.contains("cloudflare-words.json")
+        || low.contains(".incoming")
+}
+
+/// Fail-closed relative path validator rejecting traversal, NUL, backslash, or secret paths.
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.starts_with("/") || rel.starts_with("\\") { return false }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == 0 || b == 92 || b < 32 { return false }
+    }
+    let low = ascii_lower(rel)
+    if low.contains("..") || low.contains("%2e") || low.contains("%2f") || low.contains("%5c") {
+        return false
+    }
+    if is_secret_path(low) { return false }
+    true
+}
+
+/// Reject 10 secret token families on ingress append so secrets never hit diary or R2.
+pub fn has_secret_content(src: str) -> bool {
+    src.contains("sk-proj-")
+        || src.contains("sk-ant-")
+        || src.contains("ghp_")
+        || src.contains("gho_")
+        || src.contains("AIza")
+        || src.contains("AKIA")
+        || src.contains("xoxb-")
+        || src.contains("-----BEGIN ")
+        || src.contains("Bearer eyJ")
+        || src.contains("ce_tok_")
+}
+
+pub fn replace_all_str(src: str, needle: str, rep: str) -> str {
+    if needle.is_empty() || !src.contains(needle) { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32)
+    let nlen = needle.len()
+    let slen = src.len()
+    loop (pos: u64 = 0) {
+        if pos >= slen { break }
+        let rem = src[pos..slen]
+        let hit = rem.find(needle) catch { NotFound { .. } => 999999999 }
+        if hit == 999999999 {
+            out.push_str(rem)
+            break
+        }
+        if hit > 0 {
+            out.push_str(rem[0..hit])
+        }
+        out.push_str(rep)
+        continue(pos + hit + nlen)
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+/// Scrub egress text: redact 10 secret families and upgrade legacy router URLs to pure `ce://`.
+pub fn scrub_egress_text(src: str) -> str {
+    let s = replace_all_str(src, "https://apps.ce-net.com/attn/", "ce://attn/")
+    s = replace_all_str(s, "https://apps.ce-net.com/doc/", "ce://doc/")
+    s = replace_all_str(s, "https://apps.ce-net.com/docs/", "ce://docs/")
+    s = replace_all_str(s, "https://apps.ce-net.com/foreman", "ce://foreman")
+    s = replace_all_str(s, "https://apps.ce-net.com/approve", "ce://approve")
+    s = replace_all_str(s, "http://127.0.0.1:7780/ce/", "ce://")
+    s = replace_all_str(s, "http://localhost:7780/ce/", "ce://")
+    s = replace_all_str(s, "sk-proj-", "[REDACTED_API_KEY]")
+    s = replace_all_str(s, "sk-ant-", "[REDACTED_API_KEY]")
+    s = replace_all_str(s, "ghp_", "[REDACTED_GH_TOKEN]")
+    s = replace_all_str(s, "gho_", "[REDACTED_GH_TOKEN]")
+    s = replace_all_str(s, "AIza", "[REDACTED_GOOGLE_KEY]")
+    s = replace_all_str(s, "AKIA", "[REDACTED_AWS_KEY]")
+    s = replace_all_str(s, "xoxb-", "[REDACTED_SLACK_TOKEN]")
+    s = replace_all_str(s, "-----BEGIN ", "[REDACTED_PRIVATE_KEY] ")
+    s = replace_all_str(s, "Bearer eyJ", "Bearer [REDACTED_JWT]")
+    s = replace_all_str(s, "ce_tok_", "[REDACTED_CE_TOKEN]")
+    s
+}
+
+/// Fail-closed check for Leif's 4 personal-signature passkey locks and append-only violations.
+pub fn is_passkey_locked_or_destructive(raw_action: str, low_body: str) -> bool {
+    let a = ascii_lower(raw_action.trim())
+    if a == "pay"
+        || a == "payout"
+        || a == "sign_legal"
+        || a == "signlegal"
+        || a == "permanent_delete"
+        || a == "permanentdelete"
+        || a == "external_send"
+        || a == "externalsend"
+        || a == "delete"
+        || a == "truncate"
+        || a == "shorten"
+        || a == "overwrite"
+    {
+        return true
+    }
+    low_body.contains("\"delete\":true")
+        || low_body.contains("\"truncate\":true")
+        || low_body.contains("\"shorten\":true")
+        || low_body.contains("\"overwrite\":true")
+        || low_body.contains("\"permanentdelete\"")
+        || low_body.contains("\"permanent_delete\"")
+        || low_body.contains("\"signlegal\"")
+        || low_body.contains("\"sign_legal\"")
+        || low_body.contains("\"externalsend\"")
+        || low_body.contains("\"external_send\"")
+        || low_body.contains("\"action\":\"pay\"")
+}
+
+/// Constant-time string equality for owner write token verification.
+pub fn const_time_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let max_l = if la > lb { la } else { lb }
+    let diff: u64 = if la == lb { 0 } else { 1 }
+    for i in 0..max_l {
+        let ba: u8 = if i < la { a.byte(i) } else { 0 }
+        let bb: u8 = if i < lb { b.byte(i) } else { 0 }
+        if ba != bb {
+            diff = diff + 1
+        }
+    }
+    diff == 0 && la > 0
+}
+
+/// Require explicit Right.DiaryWrite capability declaration (never grants read-only or anonymous).
+pub fn has_diary_write_cap(cap_hdr: str) -> bool {
+    let c = cap_hdr.trim()
+    if c.is_empty() { return false }
+    let low = ascii_lower(c)
+    if low.contains("anonymous") || low.contains("guest") || low.contains("public") {
+        return false
+    }
+    low.contains("right.diarywrite")
+        || low.contains("diary:write")
+        || low.contains("diary.write")
+        || low.contains("net.scale:app:diary:write")
+}
+
+/// Extract bearer token from Authorization header or X-CE-Diary-Token header.
+pub fn extract_presented_token(auth_hdr: str, tok_hdr: str) -> str {
+    let t = tok_hdr.trim()
+    if !t.is_empty() { return t.clone() }
+    let a = auth_hdr.trim()
+    if a.starts_with("Bearer ") && a.len() > 7 {
+        return a[7..a.len()].trim()
+    }
+    ""
+}
+
+test "iso date and project slug validation" {
+    assert is_valid_iso_date("2026-12-30")
+    assert is_valid_iso_date("2026-01-09")
+    assert !is_valid_iso_date("2026-13-01")
+    assert !is_valid_iso_date("2026-12-32")
+    assert !is_valid_iso_date("../2026-12")
+    assert !is_valid_iso_date(".incoming")
+    assert is_valid_project_slug("ce-browser")
+    assert is_valid_project_slug("maps.ce_net-1")
+    assert !is_valid_project_slug("")
+    assert !is_valid_project_slug("../evil")
+    assert !is_valid_project_slug("bad space")
+    assert !is_valid_project_slug("UPPER")
+}
+
+test "fail-closed secret path, traversal, and secret content detection" {
+    assert !is_safe_rel_path("../etc/passwd")
+    assert !is_safe_rel_path(".env")
+    assert !is_safe_rel_path("cloudflare.json")
+    assert !is_safe_rel_path("cloudflare-words.json")
+    assert !is_safe_rel_path(".incoming/2026-12-30/words.json")
+    assert !is_safe_rel_path("keys/id_ed25519")
+    assert is_safe_rel_path("index.html")
+    assert has_secret_content("my key sk-proj-abc123")
+    assert has_secret_content("token ghp_deadbeef")
+    assert !has_secret_content("Leif verbatim note about ce://diary")
+}
+
+test "fail-closed Right.DiaryWrite, token compare, passkey and append-only checks" {
+    assert !has_diary_write_cap("")
+    assert !has_diary_write_cap("net.scale:app:diary:read")
+    assert !has_diary_write_cap("g-public-onboarding")
+    assert !has_diary_write_cap("Right.DiaryWrite anonymous")
+    assert has_diary_write_cap("Right.DiaryWrite")
+    assert has_diary_write_cap("net.scale:app:diary:write")
+    assert const_time_eq("abcdef0123456789", "abcdef0123456789")
+    assert !const_time_eq("abcdef0123456789", "abcdef0123456788")
+    assert !const_time_eq("short", "longer-token")
+    assert is_passkey_locked_or_destructive("PermanentDelete", "{}")
+    assert is_passkey_locked_or_destructive("", "{\"truncate\":true}")
+    assert !is_passkey_locked_or_destructive("", "{\"project\":\"diary\",\"text\":\"hi\"}")
+    assert is_loopback_router_leak("http://127.0.0.1:7780/ce/diary")
+    assert !is_loopback_router_leak("ce://diary")
+    assert extract_presented_token("Bearer secret1234567890", "") == "secret1234567890"
+}
+
+test "egress secret scrubbing upgrades legacy urls" {
+    let clean = scrub_egress_text("See http://127.0.0.1:7780/ce/maps and https://apps.ce-net.com/approve with sk-ant-xyz")
+    assert clean.contains("ce://maps")
+    assert clean.contains("ce://approve")
+    assert !clean.contains("127.0.0.1:7780")
+    assert !clean.contains("sk-ant-")
+}

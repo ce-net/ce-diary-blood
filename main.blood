@@ -1,0 +1,85 @@
+namespace ce_diary
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("ce-diary-blood: stdout write error")
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let home_dir = env_or("HOME", ".")
+        let host = env_or("CE_DIARY_HOST", "127.0.0.1")
+        let port_str = env_or("CE_DIARY_PORT", "18876")
+        let diary_root = env_or("CE_DIARY_ROOT", std.path.join(home_dir, "dev/diary"))
+        let diary_bin = env_or("CE_DIARY_BIN", std.path.join(home_dir, "dev/diary/bin/diary"))
+        let token_file = env_or("CE_DIARY_TOKEN_FILE", std.path.join(home_dir, ".local/state/ce-diary/write.token"))
+        let web_dir = env_or("CE_DIARY_WEB_DIR", std.path.join(home_dir, "dev/ce-diary-blood/web"))
+        let host_node = env_or("CE_NODE_NAME", "debian")
+
+        let op = if !args.is_empty() { args[0].clone() } else { "serve" }
+        if op == "--help" || op == "-h" || op == "help" {
+            emit("usage: ce-diary-blood <serve|health|days> [--host 127.0.0.1] [--port 18876] [--node NAME]\n")
+            return 0
+        }
+        if op == "health" {
+            let days = list_day_names(diary_root)
+            let out = health_json(host_node, days.len())
+            emit("$out\n")
+            return 0
+        }
+        if op == "days" {
+            let out = list_days_json(diary_root)
+            emit("$out\n")
+            return 0
+        }
+
+        let i: u64 = if op == "serve" { 1 } else { 0 }
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--host" && i + 1 < args.len() {
+                host = args[i + 1].clone()
+                i += 2
+            } else if arg == "--port" && i + 1 < args.len() {
+                port_str = args[i + 1].clone()
+                i += 2
+            } else if arg == "--node" && i + 1 < args.len() {
+                host_node = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+
+        if !is_loopback_host(host) {
+            std.sys.Stdio.eprintln("ce-diary-blood: refused non-loopback host '$host' (fail-closed loopback-only)")
+            return 2
+        }
+
+        let port_u64 = std.num.parse_u64(port_str) catch {
+            std.Malformed { .. } => 18876,
+            std.Overflow { .. } => 18876,
+        }
+        let port = if port_u64 == 0 || port_u64 > 65535 { 18876u16 } else { port_u64.to_u16() }
+
+        let paths = DiaryPaths {
+            diary_root: move diary_root,
+            diary_bin: move diary_bin,
+            token_file: move token_file,
+            web_dir: move web_dir,
+            host_node: move host_node,
+        }
+
+        provide { std.tasks.PoolTasks } {
+            return serve_http(port, paths)
+        }
+    }
+}

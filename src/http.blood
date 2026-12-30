@@ -1,0 +1,425 @@
+namespace ce_diary
+
+@derive(std.Json)
+pub struct AppendDiaryReq {
+    pub project: str,
+    pub text: str,
+    @std.Json(default)
+    pub sync_cloudflare: bool,
+}
+
+priv fn hex_val_byte(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+pub fn url_decode(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if plus_as_space && b == 43 {
+            out.push_byte(32)
+            continue(i + 1)
+        }
+        if b == 37 && i + 2 < n {
+            let hi = hex_val_byte(s.byte(i + 1))
+            let lo = hex_val_byte(s.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h * 16) + l)
+                continue(i + 3)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => "/" }
+}
+
+priv fn query_param(target: str, key: str) -> str {
+    let qpos = target.find("?") catch { NotFound { .. } => return "" }
+    if qpos + 1 >= target.len() { return "" }
+    let qs = target[(qpos + 1)..target.len()].clone()
+    let prefix = "$key="
+    for part in qs.split("&") {
+        if part.starts_with(prefix) {
+            return url_decode(part[prefix.len()..part.len()], true)
+        }
+    }
+    ""
+}
+
+priv fn parse_request_line(req: str) -> Vec<str> {
+    let lines = req.lines()
+    if lines.is_empty() { return [] }
+    lines[0].trim().split(" ")
+}
+
+pub fn extract_header_val(req: str, target_lower: str) -> str {
+    let hdr_end = req.find("\r\n\r\n") catch { NotFound { .. } => req.len() }
+    let hdr_block = req[0..hdr_end]
+    for line in hdr_block.lines() {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let name = ascii_lower(line[0..colon].clone()).trim()
+        if name == target_lower {
+            if colon + 1 < line.len() {
+                return line[(colon + 1)..line.len()].trim()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn extract_body(req: str) -> str {
+    let pos = req.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    let start = pos + 4
+    if start >= req.len() { return "" }
+    req[start..req.len()].clone()
+}
+
+priv fn parse_content_length(req: str) -> u64 {
+    let v = extract_header_val(req, "content-length")
+    if v.is_empty() { return 0 }
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+pub fn build_http_wire(status: str, ctype: str, body: [u8], head_only: bool) -> std.bytes.Bytes {
+    let blen = body.len()
+    let out = std.bytes.Bytes.with_capacity(320 + (if head_only { 0 } else { blen }))
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nServer: ce-diary-blood/")
+    out.push_str(SERVER_VERSION)
+    out.push_str("\r\nX-CE-Cell: cell:ce.diary@1.0.0\r\nX-CE-Engine: ")
+    out.push_str(ENGINE_TAG)
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Type: ")
+    out.push_str(ctype)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(blen)
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if !head_only {
+        out.push_bytes(body)
+    }
+    out
+}
+
+pub fn build_json_wire(status: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    build_http_wire(status, "application/json; charset=utf-8", std.bytes.of_str(body), head_only)
+}
+
+pub fn build_html_wire(status: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    build_http_wire(status, "text/html; charset=utf-8", std.bytes.of_str(body), head_only)
+}
+
+pub fn capability_manifest_json(host_node: str, day_count: u64) -> str {
+    "{\"ok\":true,\"schema\":\"ce.capability.manifest@1\",\"protocol\":\"TRANA-CAP-CONTENT-1.0\",\"kind\":\"diary_verbatim\",\"provider_id\":\"cap:diary\",\"cell\":\"cell:ce.diary@1.0.0\",\"engine\":\"$ENGINE_TAG\",\"version\":\"$SERVER_VERSION\",\"host_node\":\"$host_node\",\"ce_uri\":\"ce://diary\",\"title\":\"CE-Net Verbatim Cloudflare Diary\",\"owner\":\"org:ce-net\",\"catalog_path\":\"/api/trana/catalog\",\"embed_supported\":true,\"required_cap\":\"net.scale:app:diary\",\"write_right\":\"Right.DiaryWrite\",\"append_only\":true,\"day_count\":$day_count,\"passkey_locks\":[\"Pay\",\"SignLegal\",\"PermanentDelete\",\"ExternalSend\"],\"approve_uri\":\"ce://approve\",\"loopback_leaks_allowed\":false}"
+}
+
+pub fn health_json(host_node: str, day_count: u64) -> str {
+    "{\"ok\":true,\"service\":\"ce-diary-blood\",\"cell\":\"cell:ce.diary@1.0.0\",\"engine\":\"$ENGINE_TAG\",\"version\":\"$SERVER_VERSION\",\"workers\":$WORKER_COUNT,\"host_node\":\"$host_node\",\"ce_uri\":\"ce://diary\",\"append_only\":true,\"day_count\":$day_count,\"approve_uri\":\"ce://approve\"}"
+}
+
+priv fn catalog_json(diary_root: str) -> str needs { std.sys.Fs } {
+    let days = list_day_names(diary_root)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"ok\":true,\"protocol\":\"TRANA-CAP-CONTENT-1.0\",\"provider_id\":\"cap:diary\",\"ce_uri\":\"ce://diary\",\"kind\":\"diary_verbatim\",\"items\":[")
+    let limit = if days.len() > 30 { 30 } else { days.len() }
+    for i in 0..limit {
+        if i > 0 { out.push_byte(44) }
+        let d = days[i]
+        out.push_str("{\"id\":")
+        push_json_quoted(mut out, "day-$d")
+        out.push_str(",\"title\":")
+        push_json_quoted(mut out, "Diary $d (Verbatim)")
+        out.push_str(",\"domain\":\"diary_day\",\"ce_uri\":")
+        push_json_quoted(mut out, "ce://diary/#day-$d")
+        out.push_str(",\"host_cap\":\"ce://diary\"}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+priv fn serve_ui_file(web_dir: str, rel: str, head_only: bool) -> std.bytes.Bytes needs { std.sys.Fs } {
+    if !is_safe_rel_path(rel) {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"PathOrSecretDenied\"}", head_only)
+    }
+    let root_real = std.sys.Fs.resolve(web_dir) catch {
+        std.sys.IoError { .. } => return build_json_wire("404 Not Found", "{\"ok\":false,\"error\":\"web_dir_missing\"}", head_only),
+    }
+    let joined = std.path.join(root_real, rel)
+    let file_real = std.sys.Fs.resolve(joined) catch {
+        std.sys.IoError { .. } => return build_json_wire("404 Not Found", "{\"ok\":false,\"error\":\"ui_file_missing\"}", head_only),
+    }
+    let prefix = "$root_real/"
+    if !file_real.starts_with(prefix) || is_secret_path(file_real) {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"PathTraversalOrSecretDenied\"}", head_only)
+    }
+    let content = std.sys.Fs.read_text(file_real) catch {
+        std.sys.IoError { .. } => return build_json_wire("404 Not Found", "{\"ok\":false,\"error\":\"ui_unreadable\"}", head_only),
+        std.Malformed { .. } => return build_json_wire("415 Unsupported Media Type", "{\"ok\":false,\"error\":\"binary_ui\"}", head_only),
+    }
+    build_html_wire("200 OK", content, head_only)
+}
+
+priv fn handle_append(raw_req: str, paths: DiaryPaths) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } {
+    let cap_hdr = extract_header_val(raw_req, "x-ce-cap")
+    let grant_hdr = extract_header_val(raw_req, "x-ce-grant")
+    let auth_hdr = extract_header_val(raw_req, "authorization")
+    let tok_hdr = extract_header_val(raw_req, "x-ce-diary-token")
+    let action_hdr = extract_header_val(raw_req, "x-ce-action")
+
+    if cap_hdr.is_empty() && grant_hdr.is_empty() && auth_hdr.is_empty() && tok_hdr.is_empty() {
+        return build_json_wire("401 Unauthorized", "{\"ok\":false,\"error\":\"capability_required\",\"required_right\":\"Right.DiaryWrite\",\"approve_uri\":\"ce://approve\"}", false)
+    }
+
+    let body = extract_body(raw_req)
+    let low_body = ascii_lower(body)
+    if is_passkey_locked_or_destructive(action_hdr, low_body) {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"passkey_or_append_only_denied\",\"detail\":\"Diary is strictly append-only; destructive or passkey-locked actions require ce://approve\",\"approve_uri\":\"ce://approve\"}", false)
+    }
+
+    let cap_combo = "$cap_hdr $grant_hdr"
+    if !has_diary_write_cap(cap_combo) {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"insufficient_capability\",\"required_right\":\"Right.DiaryWrite\",\"approve_uri\":\"ce://approve\"}", false)
+    }
+
+    let presented = extract_presented_token(auth_hdr, tok_hdr)
+    if !verify_owner_token(paths.token_file, presented) {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"owner_token_required\",\"detail\":\"Valid Right.DiaryWrite owner token required\",\"approve_uri\":\"ce://approve\"}", false)
+    }
+
+    let req = std.json.decode<AppendDiaryReq>(body) catch {
+        std.json.Bad { .. } => return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"bad_json\"}", false),
+    }
+    let project = req.project.trim()
+    let text = req.text.trim()
+    if !is_valid_project_slug(project) {
+        return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_project_slug\"}", false)
+    }
+    if text.is_empty() || text.len() > MAX_NOTE_BYTES {
+        return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_note_length\"}", false)
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == 0 {
+            return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"nul_byte_rejected\"}", false)
+        }
+    }
+    if has_secret_content(text) {
+        return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"secret_rejected\",\"detail\":\"Refused secret-shaped content before diary/Cloudflare write\"}", false)
+    }
+
+    let rc = append_via_diary_cli(paths.diary_bin, project, text, req.sync_cloudflare)
+    if rc == 10 {
+        return build_json_wire("500 Internal Server Error", "{\"ok\":false,\"error\":\"diary_cli_append_failed\"}", false)
+    }
+    let cf_state = if rc == 1 { "synced" } else if rc == 2 { "deferred_to_timer" } else { "skipped" }
+    let out = std.bytes.Bytes.with_capacity(256 + project.len())
+    out.push_str("{\"ok\":true,\"appended\":true,\"append_only\":true,\"project\":")
+    push_json_quoted(mut out, project)
+    out.push_str(",\"cloudflare_sync\":")
+    push_json_quoted(mut out, cf_state)
+    out.push_str(",\"ce_uri\":\"ce://diary\"}")
+    let resp = out.to_str() catch { std.Malformed { .. } => "{\"ok\":true,\"appended\":true}" }
+    build_json_wire("200 OK", resp, false)
+}
+
+pub fn dispatch_http(raw_req: str, paths: DiaryPaths) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } {
+    let parts = parse_request_line(raw_req)
+    if parts.len() < 2 {
+        return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"bad_request_line\"}", false)
+    }
+    let method = parts[0]
+    let target = parts[1]
+    let head_only = method == "HEAD"
+    let qpos = target.find("?") catch { NotFound { .. } => target.len() }
+    let raw_path = target[0..qpos].clone()
+    let path = url_decode(raw_path, false)
+    let referer_hdr = extract_header_val(raw_req, "referer")
+    if is_loopback_router_leak(target) || is_loopback_router_leak(referer_hdr) {
+        return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"LoopbackHttpLeak\",\"detail\":\"Use native ce://diary URI only\"}", head_only)
+    }
+
+    if path.len() > 1 {
+        let rel_check = path[1..path.len()].clone()
+        let low_check = ascii_lower(rel_check)
+        if low_check.contains("..") || low_check.contains("%2e") || is_secret_path(low_check) {
+            return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"PathOrSecretDenied\"}", head_only)
+        }
+    }
+
+    if path == "/api/health" || path == "/health" {
+        let days = list_day_names(paths.diary_root)
+        return build_json_wire("200 OK", health_json(paths.host_node, days.len()), head_only)
+    }
+    if path == "/.well-known/ce-capability.json" {
+        let days = list_day_names(paths.diary_root)
+        return build_json_wire("200 OK", capability_manifest_json(paths.host_node, days.len()), head_only)
+    }
+    if path == "/api/trana/catalog" || path == "/api/trana/catalog.json" {
+        return build_json_wire("200 OK", catalog_json(paths.diary_root), head_only)
+    }
+
+    if method == "POST" && path == "/api/diary/append" {
+        return handle_append(raw_req, paths)
+    }
+    if method == "DELETE" || method == "PUT" || method == "PATCH" {
+        return build_json_wire("403 Forbidden", "{\"ok\":false,\"error\":\"append_only_immutable\",\"detail\":\"Prior verbatim diary entries cannot be deleted or shortened\",\"approve_uri\":\"ce://approve\"}", false)
+    }
+    if method != "GET" && method != "HEAD" {
+        return build_json_wire("405 Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}", false)
+    }
+
+    if path == "/api/diary/days" {
+        return build_json_wire("200 OK", list_days_json(paths.diary_root), head_only)
+    }
+    if path == "/api/diary/day" {
+        let d = query_param(target, "date").trim()
+        if !is_valid_iso_date(d) {
+            return build_json_wire("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_date\",\"expected\":\"YYYY-MM-DD\"}", head_only)
+        }
+        match read_day_json(paths.diary_root, d) {
+            .Some(payload) => return build_json_wire("200 OK", payload, head_only),
+            .None => return build_json_wire("404 Not Found", "{\"ok\":false,\"error\":\"day_not_found\",\"date\":\"$d\"}", head_only),
+        }
+    }
+    if path == "/" || path == "/index.html" || path == "/diary" || path == "/diary/" {
+        return serve_ui_file(paths.web_dir, "index.html", head_only)
+    }
+
+    build_json_wire("404 Not Found", "{\"ok\":false,\"error\":\"not_found\",\"ce_uri\":\"ce://diary\"}", head_only)
+}
+
+priv fn read_full_http_request(conn: std.os.Fd, mut buf: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    buf.clear()
+    let expected_total: u64 = 0
+    let headers_done = false
+    loop (reads: u64 = 0) {
+        if reads >= 64 || buf.len() >= MAX_BODY_BYTES + 16384 {
+            break
+        }
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(conn, mut tmp, 8192) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(tmp.view_of())
+        if !headers_done {
+            let current = buf.to_str() catch { std.Malformed { .. } => return .None }
+            let hdr_pos = current.find("\r\n\r\n") catch { NotFound { .. } => 99999999 }
+            if hdr_pos != 99999999 {
+                headers_done = true
+                let cl = parse_content_length(current)
+                let clamped = if cl > MAX_BODY_BYTES { MAX_BODY_BYTES } else { cl }
+                expected_total = hdr_pos + 4 + clamped
+            }
+        }
+        if headers_done && buf.len() >= expected_total {
+            break
+        }
+        continue(reads + 1)
+    }
+    if buf.is_empty() { return .None }
+    match try buf.to_str() {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn send_all_quiet(conn: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(conn, data) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_worker(move rx: std.sync.Receiver<std.os.Fd>, paths: DiaryPaths) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(2048)
+    loop (handled: u64 = 0) {
+        let conn = rx.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if read_full_http_request(conn, mut buf, mut tmp) is .Some(raw_req) {
+            let wire = dispatch_http(raw_req, paths)
+            let _ = send_all_quiet(conn, wire.view_of())
+        }
+        std.sys.Net.close_quiet(move conn)
+        continue(handled + 1)
+    }
+    std.sync.Receiver.release(move rx)
+}
+
+pub fn serve_http(port: u16, paths: DiaryPaths) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ce-diary-blood: failed to bind 127.0.0.1:$port")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("ce-diary-blood v$SERVER_VERSION ($ENGINE_TAG, $WORKER_COUNT workers) listening on 127.0.0.1:$port -> ce://diary")
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    let conn_sink = conn_ch.sink()
+    std.sync.Channel.with_receiver(conn_ch) { conn_rx =>
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _w in 0..WORKER_COUNT {
+                let t = fork {
+                    let w_rx = conn_rx.share()
+                    run_worker(move w_rx, duplicate_paths(paths))
+                }
+                workers.push_linear(move t)
+            }
+            loop (accepted: u64 = 1) {
+                if accepted == 0 { break }
+                let conn = std.sys.Net.accept(listener) catch {
+                    std.sys.IoError { .. } => continue(accepted + 1),
+                }
+                match conn_sink.send(move conn) {
+                    .Ok(()) => {},
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    },
+                }
+                continue(accepted + 1)
+            }
+            std.sync.Sink.close(conn_sink)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    std.sync.Sink.release(move conn_sink)
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.close_quiet(move listener)
+    0
+}
+
+test "manifest and health expose pure ce://diary with zero loopback leaks" {
+    let m = capability_manifest_json("debian", 6)
+    assert m.contains("TRANA-CAP-CONTENT-1.0")
+    assert m.contains("ce://diary")
+    assert m.contains("Right.DiaryWrite")
+    assert m.contains("\"append_only\":true")
+    assert !m.contains("127.0.0.1:7780")
+    assert !m.contains("apps.ce-net.com")
+    let h = health_json("debian", 6)
+    assert h.contains("pure-blood-0.0.26")
+    assert h.contains("ce://diary")
+}
+
+test "query_param parses date cleanly" {
+    assert query_param("/api/diary/day?date=2026-12-30&foo=bar", "date") == "2026-12-30"
+    assert query_param("/api/diary/day", "date") == ""
+}

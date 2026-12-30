@@ -1,0 +1,268 @@
+namespace ce_diary
+
+pub struct DiaryPaths {
+    pub diary_root: str
+    pub diary_bin: str
+    pub token_file: str
+    pub web_dir: str
+    pub host_node: str
+}
+
+pub fn duplicate_paths(p: DiaryPaths) -> DiaryPaths {
+    DiaryPaths {
+        diary_root: p.diary_root.clone(),
+        diary_bin: p.diary_bin.clone(),
+        token_file: p.token_file.clone(),
+        web_dir: p.web_dir.clone(),
+        host_node: p.host_node.clone(),
+    }
+}
+
+pub fn push_json_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn sort_desc(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2 { return }
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && xs[j] > xs[j - 1] {
+            let tmp = xs[j].clone()
+            xs[j] = xs[j - 1].clone()
+            xs[j - 1] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn file_exists_readable(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try std.sys.Fs.read_text(path)
+    res
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(s) => move s,
+        .None => "",
+    }
+}
+
+priv fn count_nonempty_lines(s: str) -> u64 {
+    let c: u64 = 0
+    for ln in s.lines() {
+        if !ln.trim().is_empty() {
+            c += 1
+        }
+    }
+    c
+}
+
+pub fn list_day_names(diary_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(diary_root) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let days: Vec<str> = []
+    for ent in entries {
+        if is_valid_iso_date(ent.name) {
+            days.push(ent.name.clone())
+        }
+    }
+    sort_desc(mut days)
+    days
+}
+
+priv fn list_day_files(day_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let files_dir = std.path.join(day_dir, "files")
+    let entries = std.sys.Fs.list(files_dir) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let names: Vec<str> = []
+    for ent in entries {
+        let nm = ent.name
+        if !nm.starts_with(".") && is_safe_rel_path(nm) {
+            names.push(nm.clone())
+        }
+    }
+    sort_desc(mut names)
+    names
+}
+
+pub fn list_days_json(diary_root: str) -> str needs { std.sys.Fs } {
+    let days = list_day_names(diary_root)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"ok\":true,\"ce_uri\":\"ce://diary\",\"append_only\":true,\"count\":")
+    out.push_u64(days.len())
+    out.push_str(",\"days\":[")
+    for i in 0..days.len() {
+        if i > 0 { out.push_byte(44) }
+        let d = days[i]
+        let ddir = std.path.join(diary_root, d)
+        let has_words_md = file_exists_readable(std.path.join(ddir, "words.md"))
+        let has_words_json = file_exists_readable(std.path.join(ddir, "words.json"))
+        let has_log = file_exists_readable(std.path.join(ddir, "log.jsonl"))
+        let cf_words = file_exists_readable(std.path.join(ddir, "cloudflare-words.json"))
+        let cf_files = file_exists_readable(std.path.join(ddir, "cloudflare.json"))
+        let log_txt = if has_log { read_text_or_empty(std.path.join(ddir, "log.jsonl")) } else { "" }
+        let log_count = count_nonempty_lines(log_txt)
+        let words_txt = if has_words_md { read_text_or_empty(std.path.join(ddir, "words.md")) } else { "" }
+        let files = list_day_files(ddir)
+
+        out.push_str("{\"date\":")
+        push_json_quoted(mut out, d)
+        out.push_str(",\"ce_uri\":")
+        push_json_quoted(mut out, "ce://diary/#day-$d")
+        out.push_str(",\"has_words_md\":")
+        out.push_str(if has_words_md { "true" } else { "false" })
+        out.push_str(",\"has_words_json\":")
+        out.push_str(if has_words_json { "true" } else { "false" })
+        out.push_str(",\"has_log\":")
+        out.push_str(if has_log { "true" } else { "false" })
+        out.push_str(",\"log_count\":")
+        out.push_u64(log_count)
+        out.push_str(",\"words_bytes\":")
+        out.push_u64(words_txt.len())
+        out.push_str(",\"files_count\":")
+        out.push_u64(files.len())
+        out.push_str(",\"cloudflare_words_synced\":")
+        out.push_str(if cf_words { "true" } else { "false" })
+        out.push_str(",\"cloudflare_files_synced\":")
+        out.push_str(if cf_files { "true" } else { "false" })
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode_error\"}" }
+}
+
+pub fn read_day_json(diary_root: str, date_str: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_iso_date(date_str) { return .None }
+    let root_real = std.sys.Fs.resolve(diary_root) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let candidate = std.path.join(root_real, date_str)
+    let day_real = std.sys.Fs.resolve(candidate) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let prefix = "$root_real/"
+    if !day_real.starts_with(prefix) { return .None }
+
+    let words_md = scrub_egress_text(read_text_or_empty(std.path.join(day_real, "words.md")))
+    let log_raw = read_text_or_empty(std.path.join(day_real, "log.jsonl"))
+    let cf_words = file_exists_readable(std.path.join(day_real, "cloudflare-words.json"))
+    let cf_files = file_exists_readable(std.path.join(day_real, "cloudflare.json"))
+    let files = list_day_files(day_real)
+
+    let log_lines: Vec<str> = []
+    for ln in log_raw.lines() {
+        let tr = ln.trim()
+        if !tr.is_empty() {
+            log_lines.push(scrub_egress_text(tr))
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096 + words_md.len() + log_raw.len())
+    out.push_str("{\"ok\":true,\"date\":")
+    push_json_quoted(mut out, date_str)
+    out.push_str(",\"ce_uri\":")
+    push_json_quoted(mut out, "ce://diary/#day-$date_str")
+    out.push_str(",\"append_only\":true,\"cloudflare_words_synced\":")
+    out.push_str(if cf_words { "true" } else { "false" })
+    out.push_str(",\"cloudflare_files_synced\":")
+    out.push_str(if cf_files { "true" } else { "false" })
+    out.push_str(",\"words_bytes\":")
+    out.push_u64(words_md.len())
+    out.push_str(",\"words_md\":")
+    push_json_quoted(mut out, words_md)
+    out.push_str(",\"log_count\":")
+    out.push_u64(log_lines.len())
+    out.push_str(",\"log_entries\":[")
+    for i in 0..log_lines.len() {
+        if i > 0 { out.push_byte(44) }
+        push_json_quoted(mut out, log_lines[i])
+    }
+    out.push_str("],\"files\":[")
+    for j in 0..files.len() {
+        if j > 0 { out.push_byte(44) }
+        push_json_quoted(mut out, files[j])
+    }
+    out.push_str("],\"signed_urls_exposed\":false}")
+    match try out.to_str() {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn verify_owner_token(token_file: str, presented: str) -> bool needs { std.sys.Fs } {
+    let p = presented.trim()
+    if p.len() < 16 { return false }
+    let stored = read_text_or_empty(token_file).trim()
+    if stored.len() < 16 { return false }
+    const_time_eq(stored, p)
+}
+
+/// Append verbatim note via `~/dev/diary/bin/diary log <project> <text>` (no shell).
+/// Return codes: 0 = appended (sync skipped), 1 = appended + cf synced, 2 = appended + cf deferred, 10 = append failed.
+pub fn append_via_diary_cli(diary_bin: str, project: str, text: str, sync_cf: bool) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(diary_bin)
+    cmd.args.push("log")
+    cmd.args.push(project.clone())
+    cmd.args.push(text.clone())
+    cmd.timeout_ns = 10_000_000_000
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return 10,
+        std.sys.Nonzero { .. } => return 10,
+    }
+    if !sync_cf {
+        return 0
+    }
+    let sync_cmd = std.sys.command(diary_bin)
+    sync_cmd.args.push("cloud")
+    sync_cmd.timeout_ns = 25_000_000_000
+    let _ = std.sys.Process.run(sync_cmd) catch {
+        std.sys.IoError { .. } => return 2,
+        std.sys.Nonzero { .. } => return 2,
+    }
+    1
+}
+
+test "sort_desc orders iso dates newest first" {
+    let xs: Vec<str> = ["2026-12-25", "2026-12-30", "2026-12-27", "2026-12-29"]
+    sort_desc(mut xs)
+    assert xs[0] == "2026-12-30"
+    assert xs[1] == "2026-12-29"
+    assert xs[2] == "2026-12-27"
+    assert xs[3] == "2026-12-25"
+}
+
+test "count_nonempty_lines skips blanks" {
+    assert count_nonempty_lines("a\n\n  \nb\n") == 2
+    assert count_nonempty_lines("") == 0
+}

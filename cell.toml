@@ -1,0 +1,17 @@
+[cell]
+id = "cell:ce.diary@1.0.0"
+name = "ce-diary-blood"
+engine = "pure-blood-0.0.26"
+protocol = "TRANA-CAP-CONTENT-1.0"
+uris = ["ce://diary"]
+scope = "CE-SCOPE-20"
+required_caps = ["net.scale:app:diary"]
+write_right = "Right.DiaryWrite"
+append_only = true
+passkey_locks = ["Pay", "SignLegal", "PermanentDelete", "ExternalSend"]
+approve_uri = "ce://approve"
+
+[limits]
+workers = 16
+max_body_bytes = 65536
+loopback_only = true

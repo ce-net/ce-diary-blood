@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ce://diary — Verbatim Cloudflare Diary</title>
+<style>
+  :root {
+    --bg:#070807; --card:#0d0f0d; --card-alt:#121512; --line:#232723;
+    --ink:#eef0ec; --muted:#9aa396; --amber:#f5a524; --green:#9bd16b;
+    --red:#f06c6c; --blue:#67b7dc;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    --sans:ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 var(--sans); min-height:100vh; }
+  header {
+    position:sticky; top:0; z-index:20; background:rgba(7,8,7,.96);
+    border-bottom:1px solid var(--line); padding:10px 18px;
+    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;
+  }
+  .brand { display:flex; align-items:center; gap:10px; font-family:var(--mono); font-size:13px; font-weight:700; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--green); box-shadow:0 0 8px rgba(155,209,107,.7); }
+  .uri { color:var(--amber); }
+  .controls { display:flex; flex-wrap:wrap; gap:6px; }
+  .btn {
+    font-family:var(--mono); font-size:12px; padding:6px 10px;
+    background:var(--card); color:var(--ink); border:1px solid var(--line);
+    border-radius:3px; text-decoration:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px;
+  }
+  .btn:hover { border-color:var(--amber); color:var(--amber); }
+  .btn.pri { background:var(--amber); color:#070807; border-color:var(--amber); font-weight:700; }
+  .btn.pri:hover { background:#ffb63d; color:#070807; }
+  .layout { max-width:1220px; margin:0 auto; padding:18px; display:grid; grid-template-columns:280px 1fr; gap:16px; }
+  @media (max-width:860px) { .layout { grid-template-columns:1fr; } }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:4px; padding:14px; }
+  .panel h2 { margin:0 0 10px; font-family:var(--mono); font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--amber); }
+  .day-list { display:flex; flex-direction:column; gap:6px; max-height:68vh; overflow:auto; }
+  .day-item {
+    border:1px solid var(--line); background:#090b09; padding:10px; border-radius:3px;
+    cursor:pointer; display:flex; flex-direction:column; gap:4px; text-align:left; color:var(--ink);
+  }
+  .day-item:hover { border-color:#3d473d; }
+  .day-item.active { border-color:var(--amber); background:#14120c; }
+  .day-item .d { font-family:var(--mono); font-size:13px; font-weight:700; display:flex; justify-content:space-between; }
+  .day-item .m { font-family:var(--mono); font-size:10px; color:var(--muted); }
+  .badge { font-family:var(--mono); font-size:10px; padding:1px 6px; border-radius:2px; border:1px solid var(--line); color:var(--muted); }
+  .badge.ok { color:var(--green); border-color:#2d4a1e; }
+  .badge.warn { color:var(--amber); border-color:#573c12; }
+  .stack { display:flex; flex-direction:column; gap:14px; }
+  .composer-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px; }
+  @media (max-width:680px) { .composer-grid { grid-template-columns:1fr; } }
+  input, textarea {
+    width:100%; background:#070807; color:var(--ink); border:1px solid var(--line);
+    border-radius:3px; padding:8px 10px; font-family:var(--mono); font-size:12px;
+  }
+  input:focus, textarea:focus { outline:none; border-color:var(--amber); }
+  textarea { min-height:86px; resize:vertical; font-family:var(--sans); font-size:13px; line-height:1.45; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; }
+  .mono { font-family:var(--mono); font-size:11px; color:var(--muted); }
+  .status { font-family:var(--mono); font-size:12px; margin-top:8px; }
+  .status.ok { color:var(--green); }
+  .status.err { color:var(--red); }
+  pre.verbatim {
+    margin:0; padding:12px; background:#090b09; border:1px solid var(--line); border-radius:3px;
+    white-space:pre-wrap; word-break:break-word; font-family:var(--sans); font-size:13.5px; line-height:1.6;
+    max-height:420px; overflow:auto;
+  }
+  .log-item { border-top:1px solid var(--line); padding:9px 0; }
+  .log-item:first-child { border-top:0; }
+  .log-head { font-family:var(--mono); font-size:11px; color:var(--amber); margin-bottom:2px; }
+  .log-body { white-space:pre-wrap; word-break:break-word; font-size:13px; }
+  .file-chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { font-family:var(--mono); font-size:11px; background:#090b09; border:1px solid var(--line); padding:3px 8px; border-radius:2px; color:var(--blue); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span><span>CLOUDFLARE DIARY</span><span class="uri">ce://diary</span></div>
+  <nav class="controls">
+    <button class="btn pri" onclick="loadDays()">Refresh</button>
+    <button class="btn" onclick="exportCurrentDay()">Export Day JSON</button>
+    <a class="btn" href="ce://maps">ce://maps</a>
+    <a class="btn" href="ce://trana">ce://trana</a>
+    <a class="btn" href="ce://foreman">ce://foreman</a>
+    <a class="btn" href="ce://approve">Passkey: ce://approve</a>
+    <a class="btn" href="./.well-known/ce-capability.json">Manifest</a>
+  </nav>
+</header>
+<main class="layout">
+  <aside class="panel">
+    <h2>Daily Verbatim Folders</h2>
+    <input type="search" id="daySearch" placeholder="Filter YYYY-MM-DD..." oninput="renderDays()" style="margin-bottom:8px;">
+    <div class="day-list" id="dayList"><div class="mono">Loading real diary folders...</div></div>
+    <div class="mono" style="margin-top:10px;">Append-only · Pure Blood 0.0.26 · Signed R2 URLs never exposed</div>
+  </aside>
+  <section class="stack">
+    <div class="panel">
+      <h2>Append Verbatim Note (Right.DiaryWrite · Owner-Gated)</h2>
+      <div class="composer-grid">
+        <input id="proj" placeholder="project slug (e.g. ce-browser)" value="ce-browser">
+        <input id="tok" type="password" placeholder="Owner write token (~/.local/state/ce-diary/write.token)" autocomplete="off">
+      </div>
+      <textarea id="noteText" placeholder="Write verbatim note to append cleanly via ~/dev/diary/bin/diary log (prior words are never deleted or shortened)..."></textarea>
+      <div class="row">
+        <label class="mono" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="syncCf" checked style="width:auto;"> Sync to Cloudflare R2 after append
+        </label>
+        <button class="btn pri" onclick="appendNote()">Append Verbatim Note</button>
+      </div>
+      <div class="status" id="appendStatus"></div>
+    </div>
+
+    <div class="panel">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <h2 style="margin:0;" id="dayTitle">Select a Day</h2>
+        <div id="syncBadges" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+      </div>
+      <pre class="verbatim" id="wordsBox">Select a date folder on the left to inspect verbatim words (words.md).</pre>
+    </div>
+
+    <div class="panel">
+      <h2>Append-Only Log Timeline (log.jsonl)</h2>
+      <div id="logBox" class="mono">No day selected.</div>
+    </div>
+
+    <div class="panel">
+      <h2>Day Attachments (filenames only, tokens scrubbed)</h2>
+      <div id="filesBox" class="file-chips"><span class="mono">None</span></div>
+    </div>
+  </section>
+</main>
+<script>
+let DAYS = [];
+let CURRENT_DAY = null;
+const tokEl = document.getElementById("tok");
+try { tokEl.value = sessionStorage.getItem("ce_diary_write_tok") || ""; } catch (_e) {}
+tokEl.addEventListener("input", () => {
+  try { sessionStorage.setItem("ce_diary_write_tok", tokEl.value); } catch (_e) {}
+});
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+async function loadDays() {
+  try {
+    const r = await fetch("./api/diary/days", {cache:"no-store"});
+    const data = await r.json();
+    DAYS = data.days || [];
+    renderDays();
+    if (!CURRENT_DAY && DAYS.length) {
+      selectDay(DAYS[0].date);
+    } else if (CURRENT_DAY) {
+      selectDay(CURRENT_DAY.date);
+    }
+  } catch (e) {
+    document.getElementById("dayList").innerHTML = '<div class="mono" style="color:#f06c6c;">Failed to load days: ' + esc(e) + '</div>';
+  }
+}
+
+function renderDays() {
+  const q = document.getElementById("daySearch").value.trim().toLowerCase();
+  const filtered = DAYS.filter(d => !q || d.date.toLowerCase().includes(q));
+  const box = document.getElementById("dayList");
+  if (!filtered.length) {
+    box.innerHTML = '<div class="mono">No matching day folders.</div>';
+    return;
+  }
+  const active = CURRENT_DAY ? CURRENT_DAY.date : "";
+  box.innerHTML = filtered.map(d => {
+    const cf = d.cloudflare_words_synced ? '<span class="badge ok">R2</span>' : '<span class="badge warn">local</span>';
+    return '<button class="day-item ' + (d.date === active ? 'active' : '') + '" onclick="selectDay(\'' + esc(d.date) + '\')">'
+      + '<span class="d"><span>' + esc(d.date) + '</span>' + cf + '</span>'
+      + '<span class="m">' + d.log_count + ' logs · ' + d.words_bytes + ' B words · ' + d.files_count + ' files</span>'
+      + '</button>';
+  }).join("");
+}
+
+async function selectDay(dateStr) {
+  try {
+    const r = await fetch("./api/diary/day?date=" + encodeURIComponent(dateStr), {cache:"no-store"});
+    if (!r.ok) return;
+    CURRENT_DAY = await r.json();
+    renderDays();
+    document.getElementById("dayTitle").textContent = "Diary " + CURRENT_DAY.date + " (Verbatim · Append-Only)";
+    document.getElementById("syncBadges").innerHTML =
+      '<span class="badge ' + (CURRENT_DAY.cloudflare_words_synced ? 'ok' : 'warn') + '">words R2: ' + (CURRENT_DAY.cloudflare_words_synced ? 'synced' : 'pending') + '</span>' +
+      '<span class="badge ' + (CURRENT_DAY.cloudflare_files_synced ? 'ok' : 'warn') + '">files R2: ' + (CURRENT_DAY.cloudflare_files_synced ? 'synced' : 'pending') + '</span>' +
+      '<span class="badge ok">tokens scrubbed</span>';
+    document.getElementById("wordsBox").textContent = CURRENT_DAY.words_md || "(No words.md captured yet for this date.)";
+    const logBox = document.getElementById("logBox");
+    const entries = CURRENT_DAY.log_entries || [];
+    if (!entries.length) {
+      logBox.innerHTML = '<div class="mono">No log.jsonl entries for this date yet.</div>';
+    } else {
+      logBox.innerHTML = entries.map(line => {
+        try {
+          const obj = JSON.parse(line);
+          return '<div class="log-item"><div class="log-head">' + esc(obj.at || "") + ' · ' + esc(obj.project || "") + (obj.file ? ' · ' + esc(obj.file) : '') + '</div><div class="log-body">' + esc(obj.text || "") + '</div></div>';
+        } catch (_e) {
+          return '<div class="log-item"><div class="log-body">' + esc(line) + '</div></div>';
+        }
+      }).join("");
+    }
+    const fb = document.getElementById("filesBox");
+    const files = CURRENT_DAY.files || [];
+    fb.innerHTML = files.length ? files.map(f => '<span class="chip">' + esc(f) + '</span>').join("") : '<span class="mono">None</span>';
+  } catch (e) {
+    document.getElementById("wordsBox").textContent = "Error loading day: " + e;
+  }
+}
+
+async function appendNote() {
+  const st = document.getElementById("appendStatus");
+  const project = document.getElementById("proj").value.trim();
+  const text = document.getElementById("noteText").value.trim();
+  const token = tokEl.value.trim();
+  const sync_cloudflare = document.getElementById("syncCf").checked;
+  if (!project || !text) {
+    st.className = "status err";
+    st.textContent = "Project slug and verbatim note text are required.";
+    return;
+  }
+  st.className = "status";
+  st.textContent = "Appending via Right.DiaryWrite...";
+  try {
+    const hdrs = {"Content-Type": "application/json", "X-CE-Cap": "Right.DiaryWrite"};
+    if (token) hdrs["X-CE-Diary-Token"] = token;
+    const r = await fetch("./api/diary/append", {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({project, text, sync_cloudflare})
+    });
+    const out = await r.json();
+    if (!r.ok || !out.ok) {
+      st.className = "status err";
+      st.textContent = "Denied (" + r.status + "): " + (out.error || "failed") + (out.detail ? " — " + out.detail : "");
+      return;
+    }
+    st.className = "status ok";
+    st.textContent = "Appended cleanly to " + out.project + " (Cloudflare sync: " + out.cloudflare_sync + ").";
+    document.getElementById("noteText").value = "";
+    await loadDays();
+  } catch (e) {
+    st.className = "status err";
+    st.textContent = "Request failed: " + e;
+  }
+}
+
+function exportCurrentDay() {
+  if (!CURRENT_DAY) return;
+  const blob = new Blob([JSON.stringify(CURRENT_DAY, null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "diary-" + CURRENT_DAY.date + ".json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+loadDays();
+</script>
+</body>
+</html>
